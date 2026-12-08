@@ -1,24 +1,26 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import CodeEditor from "./components/Editor";
 import { NavBar } from "../../components/navbar";
-import Asciidoctor from "asciidoctor";
-
-const asciidoctor = Asciidoctor();
+import { convert } from "@asciidoctor/core";
 
 export default function AsciiDocEditor() {
   const [isDarkMode, setIsDarkMode] = useState(false);
   const [value, setValue] = useState("");
   const [HTML, setHTML] = useState("");
+  const latestInput = useRef("");
 
   const toggleTheme = () => {
     setIsDarkMode(!isDarkMode);
   };
 
-  const handleChange = (val) => {
+  const handleChange = async (val) => {
+    latestInput.current = val;
     setValue(val);
-    setHTML(asciidoctor.convert(val));
+    const html = await convert(val);
+    // Skip results that a newer keystroke has already superseded.
+    if (latestInput.current === val) setHTML(html);
   };
 
   return (

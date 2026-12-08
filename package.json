@@ -17,6 +17,7 @@
     "test:coverage": "NODE_OPTIONS=--experimental-vm-modules jest --coverage"
   },
   "dependencies": {
+    "@asciidoctor/core": "^4.4.0",
     "@emotion/react": "^11.14.0",
     "@emotion/styled": "^11.14.1",
     "@faker-js/faker": "^10.6.0",
@@ -31,7 +32,6 @@
     "@tailwindcss/postcss": "^4.3.3",
     "@types/typescript": "^2.0.0",
     "@vercel/analytics": "^1.5.0",
-    "asciidoctor": "^3.0.4",
     "badge-maker": "^6.0.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -83,5 +83,10 @@
     "jest-environment-jsdom": "^30.4.1",
     "prettier": "^3.9.6",
     "xml2js": "^0.6.2"
+  },
+  "overrides": {
+    "glob": "^14.0.9",
+    "minimatch@^9.0.4": "^11.0.12",
+    "minimatch@^10.2.2": "^11.0.12"
   }
 }
