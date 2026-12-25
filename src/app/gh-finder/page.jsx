@@ -1,497 +1,636 @@
 "use client";
-import { useEffect, useState, useCallback } from "react";
-import { NavBar } from "@/components/navbar";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import BasicModal from "./modal";
+import { NavBar } from "@/components/navbar";
 import Pagination from "./pagination";
-import LabelButton from "@/app/gh-finder/label";
+import LabelButton from "./label";
+
+const REPO_URL =
+  "https://api.github.com/repos/bashamega/webdevtools/issues?state=open&per_page=100";
+const CACHE_TTL = 1000 * 60 * 30;
+const PAGE_SIZES = [5, 10, 25, 50];
+const SORTS = {
+  newest: "Newest",
+  oldest: "Oldest",
+  updated: "Recently updated",
+  comments: "Most commented",
+};
+
+function timeAgo(date) {
+  const s = Math.floor((Date.now() - new Date(date).getTime()) / 1000);
+  const units = [
+    ["year", 31536000],
+    ["month", 2592000],
+    ["day", 86400],
+    ["hour", 3600],
+    ["minute", 60],
+  ];
+  for (const [name, secs] of units) {
+    const n = Math.floor(s / secs);
+    if (n >= 1) return `${n} ${name}${n > 1 ? "s" : ""} ago`;
+  }
+  return "just now";
+}
+
+function buildSearchUrl(query, labels, assignment) {
+  const parts = ["is:issue", "is:open"];
+  if (query.trim()) parts.push(query.trim());
+  labels.forEach((l) => parts.push(`label:"${l}"`));
+  if (assignment === "assigned") parts.push("assignee:*");
+  if (assignment === "unassigned") parts.push("no:assignee");
+  return `https://api.github.com/search/issues?q=${encodeURIComponent(
+    parts.join(" "),
+  )}&per_page=100&sort=created&order=desc`;
+}
+
+async function fetchLinkedPRs(issue) {
+  try {
+    const res = await fetch(`${issue.url}/timeline?per_page=100`);
+    if (!res.ok) return [];
+    const events = await res.json();
+    return events
+      .filter(
+        (e) => e.event === "cross-referenced" && e.source?.issue?.pull_request,
+      )
+      .map((e) => e.source.issue.html_url);
+  } catch {
+    return [];
+  }
+}
 
 export default function GhFinder() {
-  const [isDarkMode, setIsDarkMode] = useState(false);
-  const [selected, setSelected] = useState(1);
+  const [isDarkMode, setIsDarkMode] = useState(true);
+  const [source, setSource] = useState("repo");
   const [data, setData] = useState([]);
-  const [selectedLabels, setSelectedLabels] = useState([]);
-  const [selectedLabelsData, setSelectedLabelsData] = useState([]);
-  const [filteredIssues, setFilteredIssues] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
 
-  // New states
   const [searchQuery, setSearchQuery] = useState("");
-  const [isAssigned, setIsAssigned] = useState(false);
-  const [showFilteredLabels, setShowFilteredLabels] = useState(false);
-  const [currentPage, setCurrentPage] = useState(10);
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [selectedLabels, setSelectedLabels] = useState([]);
+  const [labelMode, setLabelMode] = useState("all");
+  const [labelSearch, setLabelSearch] = useState("");
+  const [showAllLabels, setShowAllLabels] = useState(false);
+  const [assignment, setAssignment] = useState("any");
+  const [hasPR, setHasPR] = useState(false);
+  const [sort, setSort] = useState("newest");
   const [maxResults, setMaxResults] = useState(10);
-  const [url, setUrl] = useState({});
+  const [currentPage, setCurrentPage] = useState(1);
+  const [hydrated, setHydrated] = useState(false);
 
-  const toggleTheme = () => {
-    setIsDarkMode(!isDarkMode);
-  };
+  const cache = useRef(new Map());
 
-  const resultPerPageChoices = [5, 10, 25, 50];
-
-  const cacheKey = selected === 1 ? "webdevtools-issues" : `github-issues-100`;
-  const cacheExpirationKey = `${cacheKey}-timestamp`;
-  const cacheExpirationTime = 1000 * 60 * 30; // Cache expiration time (e.g., 30 minutes)
-
-  const fetchData = async (url) => {
-    try {
-      const response = await fetch(url);
-      const result = await response.json();
-      return result;
-    } catch (error) {
-      console.error("Error fetching data:", error);
+  // Hydrate filters from URL
+  useEffect(() => {
+    const p = new URLSearchParams(window.location.search);
+    if (p.get("q")) {
+      setSearchQuery(p.get("q"));
+      setDebouncedQuery(p.get("q"));
     }
-  };
-
-  // New function to fetch PRs linked to issues
-  const fetchPRsForIssue = async (issue) => {
-    const timelineUrl = `${issue.url}/timeline`;
-    try {
-      const response = await fetch(timelineUrl, {
-        headers: {
-          Accept: "application/vnd.github.mockingbird-preview+json",
-        },
-      });
-      const events = await response.json();
-      const linkedPRs = events?.filter(
-        (event) =>
-          event.event === "cross-referenced" &&
-          event.source?.issue?.pull_request,
-      );
-      return linkedPRs.map((pr) => pr.source.issue.pull_request.html_url);
-    } catch (error) {
-      console.log(error.message);
-      return [];
-    }
-  };
-
-  const addPRsInfoToIssues = useCallback(async (issues) => {
-    const issuesWithPRsInfo = await Promise.all(
-      issues.map(async (issue) => {
-        const linkedPRs = await fetchPRsForIssue(issue);
-        return { ...issue, linkedPRs: linkedPRs };
-      }),
-    );
-    return issuesWithPRsInfo;
+    if (p.get("labels"))
+      setSelectedLabels(p.get("labels").split(",").filter(Boolean));
+    if (p.get("match")) setLabelMode(p.get("match") === "any" ? "any" : "all");
+    if (p.get("assigned")) setAssignment(p.get("assigned"));
+    if (p.get("pr") === "1") setHasPR(true);
+    if (SORTS[p.get("sort")]) setSort(p.get("sort"));
+    if (p.get("source") === "github") setSource("github");
+    setHydrated(true);
   }, []);
 
-  // Fetch new data
+  // Sync filters to URL
   useEffect(() => {
-    const urlWebDevTools =
-      "https://api.github.com/repos/bashamega/webdevtools/issues";
-    const urlGitHub =
-      "https://api.github.com/search/issues?q=state:open+is:issue&per_page=100&page=1";
-
-    const url = selected === 1 ? urlWebDevTools : urlGitHub;
-
-    const updateData = (newData) => {
-      const now = new Date().getTime();
-      localStorage.setItem(cacheKey, JSON.stringify(newData));
-      localStorage.setItem(cacheExpirationKey, now.toString());
-
-      setData(newData);
-    };
-
-    const fetchDataAndSet = async () => {
-      const result = await fetchData(url);
-      let filteredData =
-        selected === 1
-          ? result
-            ? result.filter((item) => !item.node_id.includes("PR_"))
-            : []
-          : result
-            ? result.items
-            : [];
-      if (url === urlWebDevTools) {
-        filteredData = await addPRsInfoToIssues(filteredData);
-      }
-
-      updateData(filteredData);
-    };
-
-    const cachedData = localStorage.getItem(cacheKey);
-    const cacheTimestamp = localStorage.getItem(cacheExpirationKey);
-    const now = new Date().getTime();
-
-    if (!(
-      cachedData &&
-      cacheTimestamp &&
-      now - cacheTimestamp < cacheExpirationTime
-    )) {
-      fetchDataAndSet();
-    } else {
-      setData(JSON.parse(cachedData));
-    }
+    if (!hydrated) return;
+    const p = new URLSearchParams();
+    if (debouncedQuery) p.set("q", debouncedQuery);
+    if (selectedLabels.length) p.set("labels", selectedLabels.join(","));
+    if (labelMode !== "all") p.set("match", labelMode);
+    if (assignment !== "any") p.set("assigned", assignment);
+    if (hasPR) p.set("pr", "1");
+    if (sort !== "newest") p.set("sort", sort);
+    if (source !== "repo") p.set("source", source);
+    const qs = p.toString();
+    window.history.replaceState(
+      {},
+      "",
+      qs ? `?${qs}` : window.location.pathname,
+    );
   }, [
-    selected,
-    cacheKey,
-    cacheExpirationKey,
-    cacheExpirationTime,
-    addPRsInfoToIssues,
+    hydrated,
+    debouncedQuery,
+    selectedLabels,
+    labelMode,
+    assignment,
+    hasPR,
+    sort,
+    source,
   ]);
 
-  // Filter issues by search keywords and assignment status
+  // Debounce search
   useEffect(() => {
-    const issuesBySearch = (issues) => {
-      return issues.filter((issue) => {
-        const matchesSearch = issue.title
-          .toLowerCase()
-          .includes(searchQuery.toLowerCase());
-        const matchesAssignment = isAssigned
-          ? issue.assignees.length > 0
-          : true;
-        return matchesSearch && matchesAssignment;
-      });
-    };
+    const t = setTimeout(() => setDebouncedQuery(searchQuery), 400);
+    return () => clearTimeout(t);
+  }, [searchQuery]);
 
-    // Filter issues by label
-    const issuesByLabel = (issues) => {
-      return issues.filter((issue) => {
-        return selectedLabels.every((selectedLabel) => {
-          return issue.labels.some((label) => label.name === selectedLabel);
-        });
-      });
-    };
-
-    setFilteredIssues(issuesByLabel(issuesBySearch(data)));
-    setCurrentPage(1);
-  }, [data, isAssigned, searchQuery, selectedLabels]);
-
+  // Fetch data
   useEffect(() => {
-    // get URL and load parameters when page is refreshed
-    const newUrl = new URL(window.location);
-    setUrl(newUrl);
-    const labelsParam = newUrl.searchParams.get("labels");
+    if (!hydrated) return;
+    let cancelled = false;
+    const url =
+      source === "repo"
+        ? REPO_URL
+        : buildSearchUrl(debouncedQuery, selectedLabels, assignment);
 
-    if (labelsParam) {
-      const labelsArray = labelsParam.split(",");
-      setSelectedLabels(labelsArray);
+    const cached = cache.current.get(url);
+    if (cached && Date.now() - cached.time < CACHE_TTL) {
+      setData(cached.items);
+      setLoading(false);
+      setError(null);
+      return;
     }
-  }, []);
 
-  const getIssuesByPage = useCallback(() => {
-    const startResult = (currentPage - 1) * maxResults + 1;
-    const endResult = Math.min(currentPage * maxResults, filteredIssues.length);
-    return filteredIssues.slice(startResult - 1, endResult);
-  }, [currentPage, filteredIssues, maxResults]);
+    (async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await fetch(url);
+        if (!res.ok) {
+          throw new Error(
+            res.status === 403 || res.status === 429
+              ? "GitHub API rate limit reached. Try again in a minute."
+              : `GitHub request failed (${res.status}).`,
+          );
+        }
+        const json = await res.json();
+        let items = (source === "repo" ? json : json.items || []).filter(
+          (i) => !i.pull_request,
+        );
+        if (cancelled) return;
+        cache.current.set(url, { time: Date.now(), items });
+        setData(items);
+        setLoading(false);
 
-  const issuesByPage = getIssuesByPage();
-
-  function isDarkColor(color) {
-    // Convert the color to RGB
-    const hexColor = color.replace("#", "");
-    const r = parseInt(hexColor.substr(0, 2), 16);
-    const g = parseInt(hexColor.substr(2, 2), 16);
-    const b = parseInt(hexColor.substr(4, 2), 16);
-
-    // Calculate the luminance
-    const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-
-    // Return true if luminance is less than 0.5 (considered dark)
-    return luminance < 0.5;
-  }
-
-  function handleParametersURL(parameters, isAddingNew) {
-    if (isAddingNew) {
-      url.searchParams.set("labels", parameters.join(","));
-      window.history.pushState({}, "", url); // update URL
-    } else {
-      if (parameters.length > 0) {
-        url.searchParams.set("labels", parameters.join(","));
-      } else {
-        url.searchParams.delete("labels");
+        // Enrich with linked PRs in the background (repo issues only)
+        if (source === "repo") {
+          const enriched = await Promise.all(
+            items.map(async (i) => ({
+              ...i,
+              linkedPRs: await fetchLinkedPRs(i),
+            })),
+          );
+          if (cancelled) return;
+          cache.current.set(url, { time: Date.now(), items: enriched });
+          setData(enriched);
+        }
+      } catch (e) {
+        if (cancelled) return;
+        setError(e.message || "Failed to load issues.");
+        setData([]);
+        setLoading(false);
       }
-      window.history.pushState({}, "", url); // update URL
-    }
-  }
+    })();
 
-  function handleSelectedLabel(inputLabel) {
-    // add label in filter lists
-    if (!selectedLabels.includes(inputLabel.name)) {
-      setSelectedLabels((prevSelectedLabels) => {
-        const newSelectedLabels = [...prevSelectedLabels, inputLabel.name];
-        handleParametersURL(newSelectedLabels, true);
-        return newSelectedLabels;
-      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    hydrated,
+    source,
+    source === "github" ? debouncedQuery : null,
+    source === "github" ? selectedLabels.join(",") : null,
+    source === "github" ? assignment : null,
+  ]);
 
-      setSelectedLabelsData((prevSelectedLabelsData) => {
-        return [...prevSelectedLabelsData, inputLabel];
-      });
-    }
-    // remove label from filter lists
-    else {
-      setSelectedLabels((prevSelectedLabels) => {
-        const newSelectedLabels = prevSelectedLabels.filter(
-          (label) => label !== inputLabel.name,
-        );
-        handleParametersURL(newSelectedLabels, false);
-        return newSelectedLabels;
-      });
-
-      setSelectedLabelsData((prevSelectedLabelsData) => {
-        return prevSelectedLabelsData.filter(
-          (label) => label.name !== inputLabel.name,
-        );
-      });
-    }
-  }
-
-  if (!data.length) {
-    return (
-      <div className="flex items-center justify-center h-screen">
-        <div className="relative">
-          <div
-            className={
-              "h-24 w-24 rounded-full border-t-8 border-b-8 " +
-              (isDarkMode ? "border-gray-900" : "border-gray-100")
-            }
-          ></div>
-          <div className="absolute top-0 left-0 h-24 w-24 rounded-full border-t-8 border-b-8 border-blue-500 animate-spin"></div>
-          <p className="mt-2 text-center">Loading...</p>
-        </div>
-      </div>
+  // Label stats from loaded data
+  const labelStats = useMemo(() => {
+    const map = new Map();
+    data.forEach((i) =>
+      i.labels?.forEach((l) => {
+        const e = map.get(l.name) || { name: l.name, color: l.color, count: 0 };
+        e.count++;
+        map.set(l.name, e);
+      }),
     );
-  }
+    selectedLabels.forEach((n) => {
+      if (!map.has(n)) map.set(n, { name: n, color: "9ca3af", count: 0 });
+    });
+    return [...map.values()].sort(
+      (a, b) => b.count - a.count || a.name.localeCompare(b.name),
+    );
+  }, [data, selectedLabels]);
+
+  const filteredIssues = useMemo(() => {
+    const q = debouncedQuery.trim().toLowerCase();
+    const list = data.filter((i) => {
+      if (q) {
+        const hay =
+          `${i.title} ${i.body || ""} ${i.repository_url || ""} #${i.number}`.toLowerCase();
+        if (!q.split(/\s+/).every((w) => hay.includes(w))) return false;
+      }
+      if (assignment === "assigned" && !i.assignees?.length) return false;
+      if (assignment === "unassigned" && i.assignees?.length) return false;
+      if (hasPR && !i.linkedPRs?.length) return false;
+      if (selectedLabels.length) {
+        const names = i.labels?.map((l) => l.name) || [];
+        const test = (l) => names.includes(l);
+        if (
+          !(labelMode === "all"
+            ? selectedLabels.every(test)
+            : selectedLabels.some(test))
+        )
+          return false;
+      }
+      return true;
+    });
+    const cmp = {
+      newest: (a, b) => new Date(b.created_at) - new Date(a.created_at),
+      oldest: (a, b) => new Date(a.created_at) - new Date(b.created_at),
+      updated: (a, b) => new Date(b.updated_at) - new Date(a.updated_at),
+      comments: (a, b) => b.comments - a.comments,
+    }[sort];
+    return list.sort(cmp);
+  }, [
+    data,
+    debouncedQuery,
+    assignment,
+    hasPR,
+    selectedLabels,
+    labelMode,
+    sort,
+  ]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [
+    debouncedQuery,
+    assignment,
+    hasPR,
+    selectedLabels,
+    labelMode,
+    sort,
+    maxResults,
+    source,
+  ]);
+
+  const pageIssues = filteredIssues.slice(
+    (currentPage - 1) * maxResults,
+    currentPage * maxResults,
+  );
+
+  const toggleLabel = (name) =>
+    setSelectedLabels((prev) =>
+      prev.includes(name) ? prev.filter((l) => l !== name) : [...prev, name],
+    );
+
+  const activeFilters =
+    (debouncedQuery ? 1 : 0) +
+    selectedLabels.length +
+    (assignment !== "any" ? 1 : 0) +
+    (hasPR ? 1 : 0);
+
+  const clearAll = () => {
+    setSearchQuery("");
+    setDebouncedQuery("");
+    setSelectedLabels([]);
+    setAssignment("any");
+    setHasPR(false);
+  };
+
+  const visibleLabels = labelStats
+    .filter((l) => l.name.toLowerCase().includes(labelSearch.toLowerCase()))
+    .slice(0, showAllLabels || labelSearch ? undefined : 14);
+
+  const dark = isDarkMode;
+  const card = dark
+    ? "bg-gray-800 border-gray-700"
+    : "bg-white border-gray-200";
+  const input = `rounded-lg border px-3 py-2 text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500 ${
+    dark
+      ? "bg-gray-900 border-gray-700 text-gray-200 placeholder-gray-500"
+      : "bg-white border-gray-300 text-gray-800 placeholder-gray-400"
+  }`;
+  const muted = dark ? "text-gray-400" : "text-gray-500";
+  const strong = dark ? "text-gray-100" : "text-gray-900";
+
+  const Segmented = ({ value, onChange, options }) => (
+    <div
+      className={`inline-flex rounded-lg p-0.5 ${dark ? "bg-gray-900" : "bg-gray-100"}`}
+    >
+      {options.map(([v, label]) => (
+        <button
+          key={v}
+          type="button"
+          onClick={() => onChange(v)}
+          aria-pressed={value === v}
+          className={`px-3 py-1.5 text-sm rounded-md transition ${
+            value === v
+              ? "bg-blue-600 text-white shadow-sm"
+              : `${muted} hover:text-blue-500`
+          }`}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  );
 
   return (
     <div
-      className={`${
-        isDarkMode ? "bg-gray-900 text-gray-400" : "bg-gray-100 text-gray-500"
-      } min-h-screen w-full pb-2`}
+      className={`${dark ? "bg-gray-900" : "bg-gray-100"} min-h-screen w-full pb-10 ${muted}`}
     >
       <NavBar
         title={"GitHub Issue Finder"}
         isDarkMode={isDarkMode}
-        toggleTheme={toggleTheme}
+        toggleTheme={() => setIsDarkMode((d) => !d)}
       />
-      <div className="mt-10 flex w-screen justify-center">
-        <header>
-          <h1 className="relative z-10 font-sans text-5xl font-bold text-center text-transparent md:text-7xl bg-clip-text bg-linear-to-b from-neutral-200 to-neutral-600">
-            Github Issue Finder
-          </h1>
 
-          <div className="flex flex-col md:flex-row justify-between w-full  lg:whitespace-nowrap my-5 items-center">
-            {/* <input
-              type="text"
-              className="p-2 rounded border border-gray-400 text-black"
-              placeholder="Search issues"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            /> */}
+      <main className="mx-auto w-[92%] max-w-4xl pt-8">
+        <h1 className={`text-3xl md:text-5xl font-bold text-center ${strong}`}>
+          GitHub Issue Finder
+        </h1>
+        <p className="text-center mt-2 mb-6">
+          Find an open issue to work on, then filter by label, assignee and
+          more.
+        </p>
+
+        <section className={`rounded-xl border p-4 md:p-5 space-y-4 ${card}`}>
+          <div className="flex flex-col md:flex-row gap-3 md:items-center md:justify-between">
+            <Segmented
+              value={source}
+              onChange={setSource}
+              options={[
+                ["repo", "WebDevTools issues"],
+                ["github", "All of GitHub"],
+              ]}
+            />
             <input
-              type="text"
-              className={`
-                w-fit md:w-auto 
-                p-3 
-                rounded-lg 
-                border border-gray-300 
-                focus:ring-2 focus:ring-blue-500 
-                focus:outline-hidden 
-                transition duration-200 ease-in-out 
-                text-gray-700 
-                placeholder-gray-400 
-                shadow-xs 
-                hover:shadow-md
-                ${
-                  isDarkMode
-                    ? "bg-gray-800 text-gray-400"
-                    : "bg-gray-200 text-gray-500"
-                } `}
-              placeholder="Search issues"
+              type="search"
+              aria-label="Search issues"
+              className={`${input} md:w-80`}
+              placeholder="Search title, description or #number"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
-            <div className="flex-row items-center mx-4 my-2">
-              <div>
-                <input
-                  type="checkbox"
-                  id="isAssigned"
-                  checked={isAssigned}
-                  onChange={() => setIsAssigned(!isAssigned)}
-                  className="mr-2"
-                />
-                <label htmlFor="isAssigned">Is assigned</label>
-              </div>
-              <div>
-                <input
-                  type="checkbox"
-                  id="showFilteredLabels"
-                  checked={showFilteredLabels}
-                  onChange={() => setShowFilteredLabels(!showFilteredLabels)}
-                  className="mr-2"
-                />
-                <label htmlFor="showFilteredLabels">Show labels</label>
-              </div>
-            </div>
-            <div>
-              <p>Results per page</p>
-              <div className="flex justify-between">
-                {resultPerPageChoices.map((num) => (
-                  <button key={num} onClick={() => setMaxResults(num)}>
-                    <span
-                      className={`underline mx-1 ${
-                        num === maxResults && "text-cyan-600 font-bold"
-                      }`}
-                    >
-                      {num}
-                    </span>
-                  </button>
+          </div>
+
+          <div className="flex flex-wrap gap-x-5 gap-y-3 items-center">
+            <label className="flex items-center gap-2 text-sm">
+              Assignee
+              <select
+                className={input}
+                value={assignment}
+                onChange={(e) => setAssignment(e.target.value)}
+              >
+                <option value="any">Any</option>
+                <option value="unassigned">Unassigned</option>
+                <option value="assigned">Assigned</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-2 text-sm">
+              Sort
+              <select
+                className={input}
+                value={sort}
+                onChange={(e) => setSort(e.target.value)}
+              >
+                {Object.entries(SORTS).map(([v, l]) => (
+                  <option key={v} value={v}>
+                    {l}
+                  </option>
                 ))}
-              </div>
-            </div>
-          </div>
-
-          {showFilteredLabels && selectedLabels.length > 0 && (
-            <div className="flex w-full my-5 items-center justify-center gap-1.5">
-              {selectedLabels?.map((labelName) => {
-                const labelData = selectedLabelsData.find(
-                  (item) => item.name === labelName,
-                );
-                const id = labelData
-                  ? labelData.id
-                  : Math.random().toString(36).substr(2, 9);
-                const bgColor = labelData ? labelData.color : "C0C0C0";
-
-                return (
-                  <>
-                    <LabelButton
-                      key={id}
-                      labelId={id}
-                      name={labelName}
-                      bgColor={bgColor}
-                      isDarkColor={isDarkColor}
-                      handleSelectedLabel={handleSelectedLabel}
-                      isRemovable={true}
-                    />
-                  </>
-                );
-              })}
-            </div>
-          )}
-
-          <div className="flex gap-1.5 md:gap-3 w-full my-5 items-center justify-center">
-            <button
-              className={`md:w-1/3 px-2.5 md:px-5 py-3 md:py-4 sm:text-sm text-[12px] font-medium rounded-full transition-all duration-200 ease-in-out
-      border border-transparent focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:ring-offset-2
-      ${
-        selected === 1
-          ? "bg-blue-600 text-white shadow-lg"
-          : "bg-gray-200 text-gray-700 hover:bg-blue-700 hover:text-white"
-      }
-    `}
-              onClick={() => setSelected(1)}
-            >
-              Web Dev Tools Issues
-            </button>
-            <button
-              className={`md:w-1/3 px-4 py-3 md:py-4 sm:text-sm text-[12px] font-medium rounded-full transition-all duration-200 ease-in-out
-    border border-transparent focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:ring-offset-2
-    ${
-      selected === 2
-        ? "bg-blue-600 text-white shadow-lg"
-        : "bg-gray-200 text-gray-700 hover:bg-blue-700 hover:text-white"
-    }
-  `}
-              onClick={() => setSelected(2)}
-            >
-              GitHub
-            </button>
-            <BasicModal
-              isDarkMode={isDarkMode}
-              selectedLabels={selectedLabels}
-              setSelectedLabels={setSelectedLabels}
-              handleParametersURL={handleParametersURL}
-            />
-          </div>
-        </header>
-      </div>
-      <div className=" mx-auto w-[80%] md:w-1/2">
-        {filteredIssues.length === 0 ? (
-          <div className="bg-red-700 dark:bg-black rounded-lg pl-5 py-5 flex w-full">
-            <h3 className="text-white font-bold text-3xl">
-              No issues satisfying the criteria
-            </h3>
-          </div>
-        ) : (
-          issuesByPage.map((item) => (
-            <div
-              key={item.id}
-              // className="bg-slate-500 rounded-lg mb-5 last:mb-0 pl-5 py-5 flex justify-between items-end w-full"
-              className={` ${
-                isDarkMode
-                  ? "bg-gray-800 text-gray-400"
-                  : "bg-gray-400 text-gray-500"
+              </select>
+            </label>
+            <label
+              className={`flex items-center gap-2 text-sm ${
+                source !== "repo" ? "opacity-50" : ""
+              }`}
+              title={
+                source !== "repo" ? "Only available for WebDevTools issues" : ""
               }
-              rounded-lg mb-5 last:mb-0 pl-5 py-5 flex justify-between items-end w-full
-              transition-transform transform hover:scale-105 hover:shadow-lg
-            `}
             >
-              <div className=" overflow-hidden">
-                <Link
-                  href={item.html_url}
-                  className={` ${isDarkMode ? "text-white" : "text-black"}
-                   font-bold text-3xl hover:underline truncate block`}
-                >
-                  {item.title}
-                </Link>
-                <Link
-                  className={isDarkMode ? "text-slate-300" : "text-black"}
-                  href={item.repository_url.replace(
-                    "https://api.github.com/repos",
-                    "https://github.com",
-                  )}
-                >
-                  {item.repository_url.replace(
-                    "https://api.github.com/repos/",
-                    "",
-                  )}
-                </Link>
-                <div
-                  className={
-                    "flex flex-wrap items-center mt-3 mx-1 gap-2 " +
-                    (isDarkMode ? "text-gray-300" : "text-gray-600")
-                  }
-                >
-                  {item.labels?.map((label) => (
-                    <LabelButton
-                      key={label.id}
-                      labelId={label.id}
-                      name={label.name}
-                      bgColor={label.color}
-                      isDarkColor={isDarkColor}
-                      handleSelectedLabel={handleSelectedLabel}
-                      isRemovable={false}
-                    />
-                  ))}
-                </div>
-              </div>
-              <div className="flex flex-col items-center justify-center">
-                <div className="text-sm truncate text-white mx-3">
-                  {item.comments} Comments
-                </div>
-                {item.linkedPRs?.length > 0 && (
-                  <div className="mt-2">
-                    {item.linkedPRs.map((prUrl, index) => (
-                      <Link
-                        key={index}
-                        href={prUrl}
-                        className="text-white hover:underline"
-                      >
-                        PR #{index + 1}
-                      </Link>
-                    ))}
-                  </div>
-                )}
-              </div>
+              <input
+                type="checkbox"
+                checked={hasPR}
+                disabled={source !== "repo"}
+                onChange={(e) => setHasPR(e.target.checked)}
+              />
+              Has linked PR
+            </label>
+            {activeFilters > 0 && (
+              <button
+                type="button"
+                onClick={clearAll}
+                className="ml-auto text-sm text-blue-500 hover:underline"
+              >
+                Clear all filters ({activeFilters})
+              </button>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className={`text-sm font-medium ${strong}`}>Labels</span>
+              <input
+                type="search"
+                aria-label="Filter labels"
+                className={`${input} py-1 w-44`}
+                placeholder="Find a label"
+                value={labelSearch}
+                onChange={(e) => setLabelSearch(e.target.value)}
+              />
+              {selectedLabels.length > 1 && (
+                <Segmented
+                  value={labelMode}
+                  onChange={setLabelMode}
+                  options={[
+                    ["all", "Match all"],
+                    ["any", "Match any"],
+                  ]}
+                />
+              )}
             </div>
-          ))
+            <div className="flex flex-wrap gap-1.5">
+              {visibleLabels.length === 0 && (
+                <span className="text-sm">No labels found.</span>
+              )}
+              {visibleLabels.map((l) => (
+                <LabelButton
+                  key={l.name}
+                  name={l.name}
+                  color={l.color}
+                  count={l.count || undefined}
+                  active={selectedLabels.includes(l.name)}
+                  onClick={() => toggleLabel(l.name)}
+                />
+              ))}
+              {!labelSearch && labelStats.length > 14 && (
+                <button
+                  type="button"
+                  className="text-xs text-blue-500 hover:underline px-1"
+                  onClick={() => setShowAllLabels((s) => !s)}
+                >
+                  {showAllLabels
+                    ? "Show fewer"
+                    : `+${labelStats.length - 14} more`}
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+
+        <div className="flex items-center justify-between mt-6 mb-3 text-sm">
+          <span aria-live="polite">
+            {loading
+              ? "Loading issues…"
+              : `${filteredIssues.length} issue${filteredIssues.length === 1 ? "" : "s"}`}
+          </span>
+          <label className="flex items-center gap-2">
+            Per page
+            <select
+              className={`${input} py-1`}
+              value={maxResults}
+              onChange={(e) => setMaxResults(Number(e.target.value))}
+            >
+              {PAGE_SIZES.map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="rounded-lg border border-red-500/40 bg-red-500/10 text-red-500 p-4"
+          >
+            {error}
+          </div>
         )}
-      </div>
-      <Pagination
-        currentPage={currentPage}
-        setCurrentPage={setCurrentPage}
-        resultsPerPage={maxResults}
-        totalResults={filteredIssues.length}
-      />
+
+        {loading && (
+          <div className="space-y-3">
+            {[0, 1, 2].map((i) => (
+              <div
+                key={i}
+                className={`h-24 rounded-xl border animate-pulse ${card}`}
+              />
+            ))}
+          </div>
+        )}
+
+        {!loading && !error && filteredIssues.length === 0 && (
+          <div className={`rounded-xl border p-8 text-center ${card}`}>
+            <p className={`text-lg font-semibold ${strong}`}>
+              No issues match your filters
+            </p>
+            {activeFilters > 0 && (
+              <button
+                onClick={clearAll}
+                className="mt-2 text-blue-500 hover:underline"
+              >
+                Clear all filters
+              </button>
+            )}
+          </div>
+        )}
+
+        <ul className="space-y-3">
+          {!loading &&
+            pageIssues.map((item) => {
+              const repo = item.repository_url?.replace(
+                "https://api.github.com/repos/",
+                "",
+              );
+              return (
+                <li
+                  key={item.id}
+                  className={`rounded-xl border p-4 transition hover:border-blue-500 ${card}`}
+                >
+                  <div className="flex gap-4 justify-between">
+                    <div className="min-w-0">
+                      <a
+                        href={item.html_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className={`font-semibold text-lg hover:text-blue-500 hover:underline ${strong}`}
+                      >
+                        {item.title}
+                      </a>
+                      <div className="text-xs mt-1">
+                        {repo && (
+                          <Link
+                            href={`https://github.com/${repo}`}
+                            target="_blank"
+                            className="hover:underline"
+                          >
+                            {repo}
+                          </Link>
+                        )}{" "}
+                        #{item.number} · opened {timeAgo(item.created_at)} by{" "}
+                        {item.user?.login}
+                        {item.updated_at !== item.created_at &&
+                          ` · updated ${timeAgo(item.updated_at)}`}
+                      </div>
+                      {item.labels?.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 mt-3">
+                          {item.labels.map((l) => (
+                            <LabelButton
+                              key={l.id}
+                              name={l.name}
+                              color={l.color}
+                              active={selectedLabels.includes(l.name)}
+                              onClick={() => toggleLabel(l.name)}
+                            />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <div className="shrink-0 text-right text-sm space-y-1">
+                      <div>💬 {item.comments}</div>
+                      {item.assignees?.length > 0 ? (
+                        <div className="flex justify-end -space-x-2">
+                          {item.assignees.map((a) => (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              key={a.id}
+                              src={a.avatar_url}
+                              alt={a.login}
+                              title={`Assigned to ${a.login}`}
+                              className="w-6 h-6 rounded-full border-2 border-gray-800"
+                            />
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="text-green-500 text-xs">Unassigned</div>
+                      )}
+                      {item.linkedPRs?.map((u, i) => (
+                        <a
+                          key={u}
+                          href={u}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="block text-purple-400 hover:underline"
+                        >
+                          PR #{i + 1}
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+        </ul>
+
+        <Pagination
+          currentPage={currentPage}
+          setCurrentPage={setCurrentPage}
+          resultsPerPage={maxResults}
+          totalResults={filteredIssues.length}
+          isDarkMode={isDarkMode}
+        />
+      </main>
     </div>
   );
 }

@@ -1,48 +1,31 @@
 import React from "react";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent } from "@testing-library/react";
 import LabelButton from "@/app/gh-finder/label";
 import Pagination from "@/app/gh-finder/pagination";
-import BasicModal from "@/app/gh-finder/modal";
 
 describe("Label component", () => {
-  test("Check Label name", () => {
-    render(
-      <LabelButton
-        key={1}
-        labelId={1}
-        name={"Test github label"}
-        bgColor={"blue"}
-        isDarkColor={() => {}}
-        handleSelectedLabel={() => {}}
-      />,
-    );
-
-    const findText = screen.getByText("Test github label");
-    expect(findText).toBeInTheDocument();
+  test("renders label name", () => {
+    render(<LabelButton name="Test github label" color="0000ff" />);
+    expect(screen.getByText("Test github label")).toBeInTheDocument();
   });
 
-  test("Check Label with random color", () => {
-    const randomColor = "#123456";
-    render(
-      <LabelButton
-        key={2}
-        labelId={2}
-        name={"Random Color Label"}
-        bgColor={"123456"}
-        isDarkColor={() => {}}
-        handleSelectedLabel={() => {}}
-      />,
-    );
+  test("applies label color", () => {
+    render(<LabelButton name="Random Color Label" color="123456" />);
+    expect(screen.getByRole("button")).toHaveStyle("background-color: #123456");
+  });
 
-    const findText = screen.getByText("Random Color Label");
-
-    expect(findText).toBeInTheDocument();
-    expect(findText).toHaveStyle(`background-color: ${randomColor}`);
+  test("calls onClick and reflects active state", () => {
+    const onClick = jest.fn();
+    render(<LabelButton name="bug" color="ff0000" active onClick={onClick} />);
+    const btn = screen.getByRole("button");
+    expect(btn).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(btn);
+    expect(onClick).toHaveBeenCalled();
   });
 });
 
 describe("Pagination component", () => {
-  test("Check if Pagination exist", () => {
+  test("renders navigation with page buttons plus Prev/Next", () => {
     render(
       <Pagination
         currentPage={1}
@@ -51,53 +34,20 @@ describe("Pagination component", () => {
         totalResults={50}
       />,
     );
-
-    const pagination = screen.getByRole("navigation");
-    expect(pagination).toBeInTheDocument();
+    expect(screen.getByRole("navigation")).toBeInTheDocument();
+    expect(screen.getAllByRole("button")).toHaveLength(7);
+    expect(screen.getByText("Prev")).toBeDisabled();
   });
 
-  test("Check if Pagination have 5 tabs", () => {
+  test("renders nothing for a single page", () => {
     render(
       <Pagination
         currentPage={1}
         setCurrentPage={() => {}}
         resultsPerPage={10}
-        totalResults={50}
+        totalResults={5}
       />,
     );
-    const paginationTabs = screen.getAllByRole("button");
-    expect(paginationTabs).toHaveLength(5);
-  });
-});
-
-describe("Modal component", () => {
-  test("Check if Modal pops up and the correct checkboxes are checked", () => {
-    const selectedLabels = ["enhancement", "Feature"];
-
-    render(
-      <BasicModal
-        isDarkMode={false}
-        selectedLabels={selectedLabels}
-        setSelectedLabels={() => {}}
-        handleParametersURL={() => {}}
-      />,
-    );
-
-    // simulate clicking the button that opens the modal
-    const openModalButton = screen.getByRole("button", { name: /filter/i });
-    fireEvent.click(openModalButton);
-
-    waitFor(() => {
-      expect(screen.getByRole("dialog")).toBeInTheDocument();
-    });
-
-    // check the boxes
-    const enhancementCheckbox = screen.getByRole("checkbox", {
-      name: /enhancement/i,
-    });
-    const featureCheckbox = screen.getByRole("checkbox", { name: /feature/i });
-
-    expect(enhancementCheckbox).toBeChecked();
-    expect(featureCheckbox).toBeChecked();
+    expect(screen.queryByRole("navigation")).toBeNull();
   });
 });
