@@ -32,21 +32,35 @@ function timeAgo(date) {
   return "just now";
 }
 
-function buildSearchUrl(query, labels, assignment) {
+const SEARCH_SORT = {
+  newest: ["created", "desc"],
+  oldest: ["created", "asc"],
+  updated: ["updated", "desc"],
+  comments: ["comments", "desc"],
+};
+
+function buildSearchUrl(query, labels, labelMode, assignment, sort) {
   const parts = ["is:issue", "is:open"];
   if (query.trim()) parts.push(query.trim());
-  labels.forEach((l) => parts.push(`label:"${l}"`));
+  const quoted = labels.map((l) => `"${l.replace(/"/g, "")}"`);
+  if (labelMode === "any" && quoted.length) {
+    // A comma-separated label list is an OR in GitHub search
+    parts.push(`label:${quoted.join(",")}`);
+  } else {
+    quoted.forEach((l) => parts.push(`label:${l}`));
+  }
   if (assignment === "assigned") parts.push("assignee:*");
   if (assignment === "unassigned") parts.push("no:assignee");
+  const [sortBy, order] = SEARCH_SORT[sort] || SEARCH_SORT.newest;
   return `https://api.github.com/search/issues?q=${encodeURIComponent(
     parts.join(" "),
-  )}&per_page=100&sort=created&order=desc`;
+  )}&per_page=100&sort=${sortBy}&order=${order}`;
 }
 
 async function fetchLinkedPRs(issue) {
   try {
     const res = await fetch(`${issue.url}/timeline?per_page=100`);
-    if (!res.ok) return [];
+    if (!res.ok) return null;
     const events = await res.json();
     return events
       .filter(
@@ -54,7 +68,7 @@ async function fetchLinkedPRs(issue) {
       )
       .map((e) => e.source.issue.html_url);
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -62,6 +76,7 @@ export default function GhFinder() {
   const [isDarkMode, setIsDarkMode] = useState(true);
   const [source, setSource] = useState("repo");
   const [data, setData] = useState([]);
+  const [enrichFailed, setEnrichFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
@@ -77,6 +92,7 @@ export default function GhFinder() {
   const [maxResults, setMaxResults] = useState(10);
   const [currentPage, setCurrentPage] = useState(1);
   const [hydrated, setHydrated] = useState(false);
+  const prActive = hasPR && source === "repo";
 
   const cache = useRef(new Map());
 
@@ -92,7 +108,7 @@ export default function GhFinder() {
     if (p.get("match")) setLabelMode(p.get("match") === "any" ? "any" : "all");
     if (p.get("assigned")) setAssignment(p.get("assigned"));
     if (p.get("pr") === "1") setHasPR(true);
-    if (SORTS[p.get("sort")]) setSort(p.get("sort"));
+    if (Object.hasOwn(SORTS, p.get("sort"))) setSort(p.get("sort"));
     if (p.get("source") === "github") setSource("github");
     setHydrated(true);
   }, []);
@@ -105,7 +121,7 @@ export default function GhFinder() {
     if (selectedLabels.length) p.set("labels", selectedLabels.join(","));
     if (labelMode !== "all") p.set("match", labelMode);
     if (assignment !== "any") p.set("assigned", assignment);
-    if (hasPR) p.set("pr", "1");
+    if (prActive) p.set("pr", "1");
     if (sort !== "newest") p.set("sort", sort);
     if (source !== "repo") p.set("source", source);
     const qs = p.toString();
@@ -120,7 +136,7 @@ export default function GhFinder() {
     selectedLabels,
     labelMode,
     assignment,
-    hasPR,
+    prActive,
     sort,
     source,
   ]);
@@ -138,14 +154,48 @@ export default function GhFinder() {
     const url =
       source === "repo"
         ? REPO_URL
-        : buildSearchUrl(debouncedQuery, selectedLabels, assignment);
+        : buildSearchUrl(
+            debouncedQuery,
+            selectedLabels,
+            labelMode,
+            assignment,
+            sort,
+          );
 
+    // Adds linked PRs in the background. Only a fully successful run is cached
+    // as complete; failed timeline lookups leave linkedPRs undefined.
+    const enrich = async (items) => {
+      let failed = 0;
+      const enriched = await Promise.all(
+        items.map(async (i) => {
+          const linkedPRs = await fetchLinkedPRs(i);
+          if (linkedPRs === null) {
+            failed++;
+            return i;
+          }
+          return { ...i, linkedPRs };
+        }),
+      );
+      if (cancelled) return;
+      cache.current.set(url, {
+        time: Date.now(),
+        items: enriched,
+        complete: failed === 0,
+      });
+      setData(enriched);
+      setEnrichFailed(failed > 0);
+    };
+
+    setEnrichFailed(false);
     const cached = cache.current.get(url);
     if (cached && Date.now() - cached.time < CACHE_TTL) {
       setData(cached.items);
       setLoading(false);
       setError(null);
-      return;
+      if (!cached.complete && source === "repo") enrich(cached.items);
+      return () => {
+        cancelled = true;
+      };
     }
 
     (async () => {
@@ -165,22 +215,16 @@ export default function GhFinder() {
           (i) => !i.pull_request,
         );
         if (cancelled) return;
-        cache.current.set(url, { time: Date.now(), items });
+        cache.current.set(url, {
+          time: Date.now(),
+          items,
+          complete: source !== "repo",
+        });
         setData(items);
         setLoading(false);
 
         // Enrich with linked PRs in the background (repo issues only)
-        if (source === "repo") {
-          const enriched = await Promise.all(
-            items.map(async (i) => ({
-              ...i,
-              linkedPRs: await fetchLinkedPRs(i),
-            })),
-          );
-          if (cancelled) return;
-          cache.current.set(url, { time: Date.now(), items: enriched });
-          setData(enriched);
-        }
+        if (source === "repo") await enrich(items);
       } catch (e) {
         if (cancelled) return;
         setError(e.message || "Failed to load issues.");
@@ -199,6 +243,8 @@ export default function GhFinder() {
     source === "github" ? debouncedQuery : null,
     source === "github" ? selectedLabels.join(",") : null,
     source === "github" ? assignment : null,
+    source === "github" ? labelMode : null,
+    source === "github" ? sort : null,
   ]);
 
   // Label stats from loaded data
@@ -229,7 +275,7 @@ export default function GhFinder() {
       }
       if (assignment === "assigned" && !i.assignees?.length) return false;
       if (assignment === "unassigned" && i.assignees?.length) return false;
-      if (hasPR && !i.linkedPRs?.length) return false;
+      if (prActive && !i.linkedPRs?.length) return false;
       if (selectedLabels.length) {
         const names = i.labels?.map((l) => l.name) || [];
         const test = (l) => names.includes(l);
@@ -253,7 +299,7 @@ export default function GhFinder() {
     data,
     debouncedQuery,
     assignment,
-    hasPR,
+    prActive,
     selectedLabels,
     labelMode,
     sort,
@@ -264,13 +310,19 @@ export default function GhFinder() {
   }, [
     debouncedQuery,
     assignment,
-    hasPR,
+    prActive,
     selectedLabels,
     labelMode,
     sort,
     maxResults,
     source,
   ]);
+
+  // Keep the current page valid when replacement results are smaller
+  useEffect(() => {
+    const pages = Math.max(1, Math.ceil(filteredIssues.length / maxResults));
+    setCurrentPage((p) => Math.min(p, pages));
+  }, [filteredIssues.length, maxResults]);
 
   const pageIssues = filteredIssues.slice(
     (currentPage - 1) * maxResults,
@@ -286,7 +338,7 @@ export default function GhFinder() {
     (debouncedQuery ? 1 : 0) +
     selectedLabels.length +
     (assignment !== "any" ? 1 : 0) +
-    (hasPR ? 1 : 0);
+    (prActive ? 1 : 0);
 
   const clearAll = () => {
     setSearchQuery("");
@@ -499,6 +551,16 @@ export default function GhFinder() {
             </select>
           </label>
         </div>
+
+        {enrichFailed && !error && (
+          <div
+            role="status"
+            className="mb-3 rounded-lg border border-yellow-500/40 bg-yellow-500/10 text-yellow-500 p-3 text-sm"
+          >
+            Some linked-PR lookups failed (likely GitHub rate limiting), so
+            linked PRs may be missing.
+          </div>
+        )}
 
         {error && (
           <div
